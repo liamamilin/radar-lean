@@ -6,14 +6,20 @@ extension Engine {
     /// the user's own focus words can make it more than an ordinary update.
     static func judgeArticle(plan: WatchPlan, kind: SourceKind, entry: Entry, about: Bool, official: Bool = false) -> Judged {
         let t = entry.title.lowercased()
-        if isPricingNews(entry.title) { return Judged(reason: "价格 / 额度 / 套餐相关", kind: "majorUpdate") }
         if let f = plan.focus, !f.isEmpty, Keywords.matches(entry.title, any: f) {
             return Judged(reason: "命中你关注的内容（\(f.joined(separator: "、"))）", kind: "majorUpdate")
+        }
+        if (official || plan.type == .topic) && isPricingNews(entry.title) {
+            return Judged(reason: "价格 / 额度 / 套餐相关", kind: "majorUpdate")
         }
         guard about else { return Judged(reason: "官方来源新内容（没有提到关注对象）", kind: "update") }
         // an official feed also carries customer stories ("X cuts launch hours by 68%"): only a title that announces something counts
         let announces = ["introducing", "launching", "launch ", "announcing", "releasing", "release ", "new ", "now available", "is here"].contains { t.hasPrefix($0) }
-        let major = official ? announces : majorWords.contains { t.contains($0) }
+        // unfiltered third-party RSS/news feeds stay ordinary updates so high-volume news wires do not flood "重大更新"
+        let major: Bool
+        if official { major = announces }
+        else if plan.type == .feed && plan.include.isEmpty { major = false }
+        else { major = majorWords.contains { t.contains($0) } }
         return Judged(reason: kind == .list ? "列表页新条目" : "新文章", kind: major ? "majorUpdate" : "update")
     }
 

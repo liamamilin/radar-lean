@@ -38,6 +38,22 @@ public final class Discovery {
 
     public init(fetcher: Fetcher, store: Store) { self.fetcher = fetcher; self.store = store }
 
+    /// Recognizes manual GitHub discovery shortcuts (`github:popular`, `github:top`, `github:search:<query>`, or `https://github.com/trending`).
+    public static func manualGitHubSpec(for input: String) -> SourceSpec? {
+        let t = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        let low = t.lowercased()
+        if let cfg = PlanParser.githubDiscoveryConfig(in: t) { return cfg.sourceSpec }
+        if low == "github:popular" || low == "github:top" || low == "github:trending" {
+            return GitHubDiscoveryConfig(days: 7, top: 20).sourceSpec
+        }
+        if low.hasPrefix("github:search:") {
+            let q = String(t.dropFirst("github:search:".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !q.isEmpty else { return nil }
+            return SourceSpec(kind: .githubSearch, endpoint: q, name: "GitHub · \(q)", interval: 12 * 3600)
+        }
+        return nil
+    }
+
     /// Candidate sources for a plan (not yet probed).
     public func specs(for plan: WatchPlan, text: String) async -> [SourceSpec] {
         switch plan.type {
@@ -46,6 +62,7 @@ public final class Discovery {
             return [SourceSpec(kind: .githubReleases, endpoint: repo, name: "\(repo) Releases")]
         case .feed, .webpage:
             guard let u = plan.targetURL else { return [] }
+            if let ghSpec = Self.manualGitHubSpec(for: u) { return [ghSpec] }
             var out: [SourceSpec] = []
             if let s = try? await fetcher.sniff(u) {
                 if s.isFeed { out.append(SourceSpec(kind: .rss, endpoint: u, name: URL(string: u)?.host ?? u)) }
@@ -61,6 +78,9 @@ public final class Discovery {
             if plan.type == .webpage { out.sort { $0.kind == .web && $1.kind != .web } }
             return out
         case .topic:
+            if let cfg = PlanParser.githubDiscoveryConfig(in: text) {
+                return [cfg.sourceSpec]
+            }
             let l = (text + " " + plan.include.joined(separator: " ") + " " + plan.title).lowercased()
             let tokens = Set(l.split(whereSeparator: { !($0.isLetter || $0.isNumber) || !$0.isASCII }).map(String.init))
             guard let topic = Self.topics.first(where: { t in
@@ -126,7 +146,7 @@ public final class Discovery {
     public func probe(_ spec: SourceSpec, include: [String] = []) async -> Candidate {
         let existing = (try? await store.db.read { try Source.filter(Column("uniqueKey") == spec.uniqueKey).fetchCount($0) })?.advanced(by: 0) ?? 0
         do {
-            let r = spec.kind == .githubSearch ? try await fetcher.sampleSearch(spec.endpoint) : try await fetcher.fetch(spec)
+            let r = spec.kind == .githubSearch ? try await fetcher.sampleSearch(spec.endpoint, selector: spec.selector) : try await fetcher.fetch(spec)
             if r.entries.isEmpty && spec.kind != .githubReleases { throw RadarError.parse("没有读到任何内容") }
             let hits = include.isEmpty ? nil : r.entries.filter { Keywords.matches($0.title + " " + $0.summary, any: include) }.count
             return Candidate(spec: spec, ok: true, title: r.title, samples: spec.kind == .web ? [String(r.entries[0].summary.prefix(240))] : r.entries.prefix(4).map { $0.title }, error: nil, existing: existing > 0,
@@ -162,9 +182,10 @@ public final class Discovery {
                 return r.sorted { $0.0 < $1.0 }.map { $0.1 }
             }
         }
-        async let webSpecs: [SourceSpec] = plan.type == .topic ? searchSpecs(plan: plan, text: text) : []   // overlaps with the GitHub probes
+        let isGlobalGitHub = PlanParser.githubDiscoveryConfig(in: text) != nil
+        async let webSpecs: [SourceSpec] = (plan.type == .topic && !isGlobalGitHub) ? searchSpecs(plan: plan, text: text) : []   // overlaps with the GitHub probes
         var out = await probeAll(await specs(for: plan, text: text), include: [])
-        if plan.type == .topic || plan.type == .feed {          // official channels of every product / company the watch names
+        if (plan.type == .topic || plan.type == .feed) && !isGlobalGitHub {          // official channels of every product / company the watch names
             let known = Set(out.map { $0.spec.uniqueKey })
             let official = OfficialCatalog.entities(in: text).flatMap { $0.channels }.filter { $0.auto }.map { $0.spec }.filter { !known.contains($0.uniqueKey) }
             var cands = await probeAll(official, include: [])

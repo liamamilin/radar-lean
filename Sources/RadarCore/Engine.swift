@@ -200,12 +200,13 @@ public final class Engine {
 
     static let aiHints = ["ai", "llm", "llms", "gpt", "model", "models", "inference", "agent", "agents", "mcp", "claude", "codex", "qwen", "deepseek", "ollama", "gpu",
                           "模型", "大模型", "智能体", "人工智能"]
-    static let majorWords = ["release", "released", "launch", "introducing", "announcing", "announce", "open source", "open-source", "v1", "1.0", "2.0",
-                             "发布", "上线", "重磅", "全新", "正式版", "major"]
+    static let majorWords = ["release", "released", "launch", "introducing", "announcing", "open source", "open-source", "v1", "1.0", "2.0",
+                             "正式版", "开源"]
 
     /// Plan, price and usage-allowance news changes what a user can do with a product, so it counts as important even without launch words in the title.
-    static let pricingWords = ["pricing", "price", "usage limit", "message limit", "allowance", "quota", "credits", "subscription", "billing", "free tier",
-                               "额度", "价格", "降价", "涨价", "套餐", "资费", "订阅", "翻倍", "限额", "免费版"]
+    static let pricingWords = ["pricing", "price cut", "price drop", "price increase", "price hike",
+                               "usage limit", "message limit", "allowance", "quota", "api credits", "free credits", "subscription", "billing", "free tier",
+                               "额度", "降价", "涨价", "套餐", "资费", "订阅", "翻倍", "限额", "免费版"]
     static func isPricingNews(_ title: String) -> Bool {
         let t = title.lowercased()
         return pricingWords.contains { t.contains($0) } || t.range(of: #"\bpro\s?\d{2,3}\b"#, options: .regularExpression) != nil   // "Pro 100", "Pro 200"
@@ -252,20 +253,28 @@ public final class Engine {
                 || (Keywords.matches(topics, any: plan.include) && Keywords.matches(said, any: aiHints))
             guard wanted, plan.exclude.isEmpty || !Keywords.matches(said + " " + topics, any: plan.exclude) else { return nil }
             let stars = Int(entry.meta["stars"] ?? "") ?? 0
-            let age = Date().timeIntervalSince(entry.publishedAt ?? entry.firstSeenAt) / 86400
-            guard worthAlert(stars: stars, ageDays: age, minStars: plan.minStars) else { return nil }
+            let age = max(0, now.timeIntervalSince(entry.publishedAt ?? entry.firstSeenAt) / 86400)
+            let isTopList = entry.meta["topN"] != nil
+            func meetsBar(_ s: Int) -> Bool {
+                if isTopList { return s >= (plan.minStars ?? 10) }
+                return worthAlert(stars: s, ageDays: age, minStars: plan.minStars)
+            }
+            guard meetsBar(stars) else { return nil }
             // a known project only alerts when it crosses this watch's bar now (it was below it before)
             var rising: Int?
             if case .metrics(let prev) = change {
                 let was = Int(prev["stars"] ?? "") ?? 0
-                guard !worthAlert(stars: was, ageDays: age, minStars: plan.minStars) else { return nil }
+                guard !meetsBar(was) else { return nil }
                 rising = was
             } else if case .changed = change { return nil }
             // cheap sanity: a real project says what it is, and a pile of stars with zero forks is usually inflated
             let forks = Int(entry.meta["forks"] ?? "") ?? 0
-            guard entry.summary.count >= 10, !(stars >= 200 && forks * 100 < stars), !(stars >= 20 && forks == 0) else { return nil }
+            let hasCJKDesc = entry.summary.unicodeScalars.contains { $0.value > 0x2E80 }
+            guard entry.summary.count >= (hasCJKDesc ? 4 : 10), !(stars >= 200 && forks * 100 < stars), !(stars >= 20 && forks == 0) else { return nil }
             let lang = entry.meta["language"].flatMap { $0.isEmpty ? nil : " · " + $0 } ?? ""
-            if let was = rising { return Judged(reason: "项目升温 · ★\(was) → ★\(stars) · 创建 \(Int(age)) 天\(lang)", kind: "newProject") }
+            let rankTag = entry.meta["rank"].flatMap { $0.isEmpty ? nil : " #\($0)" } ?? ""
+            if let was = rising { return Judged(reason: "项目升温\(rankTag) · ★\(was) → ★\(stars) · 创建 \(Int(age)) 天\(lang)", kind: "newProject") }
+            if isTopList { return Judged(reason: "热门新项目\(rankTag) · 创建 \(Int(age)) 天 · ★\(stars)\(lang)", kind: "newProject") }
             return Judged(reason: "新项目 · 创建 \(Int(age)) 天 · ★\(stars)\(lang)", kind: "newProject")
         case .hackerNews:
             guard relevant(hay) else { return nil }

@@ -66,7 +66,7 @@ struct WatchDetailView: View {
                     ForEach(sources) { s in sourceRow(s) }
                     Button { ContentView.exportSources(model.store) } label: { Label("导出全部信息源（JSON）", systemImage: "square.and.arrow.up") }
                     HStack {
-                        TextField("添加来源 URL（GitHub 仓库 / RSS / 网页）", text: $addURL).onSubmit(addSource)
+                        TextField("添加来源 URL（GitHub 仓库 / RSS / 网页 / github:popular）", text: $addURL).onSubmit(addSource)
                         Button("添加", action: addSource).disabled(addURL.isEmpty)
                     }
                     if let addMessage { Text(addMessage).font(.caption).foregroundStyle(.orange) }
@@ -158,6 +158,7 @@ struct WatchDetailView: View {
                 Link(e.title, destination: URL(string: e.canonicalURL) ?? URL(string: "about:blank")!).font(.headline)
                 if !e.summary.isEmpty { Text(e.summary).font(.caption).foregroundStyle(.secondary).lineLimit(2) }
                 HStack(spacing: 8) {
+                    if let r = e.meta["rank"], !r.isEmpty { Text("#\(r)").bold() }
                     if let st = e.meta["stars"] { Text("★ \(st)") }
                     if let l = e.meta["language"], !l.isEmpty { Text(l) }
                     Text("发现于 " + e.firstSeenAt.formatted(.relative(presentation: .named)))
@@ -300,6 +301,17 @@ struct WatchDetailView: View {
         let u = addURL.trimmingCharacters(in: .whitespaces)
         addMessage = "试读中…"
         Task {
+            if let ghSpec = Discovery.manualGitHubSpec(for: u) {
+                let c = await model.discovery.probe(ghSpec)
+                if c.ok {
+                    _ = try? model.store.attach(watchID: watchID, spec: c.spec)
+                    addMessage = nil; addURL = ""
+                    await model.check(watchID: watchID)
+                } else {
+                    addMessage = c.error ?? "无法读取 GitHub 搜索来源"
+                }
+                return
+            }
             var p = PlanParser.parse(u); p.targetURL = PlanParser.url(in: u) ?? u
             let cands = await model.discovery.findSources(plan: p, text: u)
             if let c = cands.first(where: { $0.ok }) {

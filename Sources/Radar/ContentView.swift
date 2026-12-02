@@ -236,8 +236,17 @@ struct EventRow: View {
 }
 
 struct UpdatesView: View {
+    private struct ReloadKey: Equatable {
+        var revision: Int
+        var unreadOnly: Bool
+        var filterWatchID: Int64?
+        var filterKind: String?
+        var query: String
+    }
+
     @EnvironmentObject var model: AppModel
     @State private var events: [Event] = []
+    @State private var hasAnyEvents = false
     @State private var titles: [Int64: String] = [:]
     @State private var loaded = false
     @State private var query = ""
@@ -250,17 +259,16 @@ struct UpdatesView: View {
         unreadOnly || filterWatchID != nil || filterKind != nil || !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
-    private var filteredEvents: [Event] {
-        let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return events.filter { e in
-            if unreadOnly && e.readAt != nil { return false }
-            if let wid = filterWatchID, e.watchID != wid { return false }
-            if let k = filterKind, e.kind != k { return false }
-            guard !q.isEmpty else { return true }
-            if e.title.lowercased().contains(q) || e.reason.lowercased().contains(q) || e.evidenceURL.lowercased().contains(q) { return true }
-            if let wt = titles[e.watchID], wt.lowercased().contains(q) { return true }
-            return e.evidence.contains { $0.name.lowercased().contains(q) }
-        }
+    private var activeFilterChips: [String] {
+        var chips: [String] = []
+        if unreadOnly { chips.append("仅未读") }
+        if let k = filterKind { chips.append(Engine.kindName(k)) }
+        if let wid = filterWatchID, let t = titles[wid] { chips.append(t) }
+        return chips
+    }
+
+    private var reloadKey: ReloadKey {
+        ReloadKey(revision: model.revision, unreadOnly: unreadOnly, filterWatchID: filterWatchID, filterKind: filterKind, query: query.trimmingCharacters(in: .whitespacesAndNewlines))
     }
 
     private func clearFilters() {
@@ -268,30 +276,44 @@ struct UpdatesView: View {
     }
 
     var body: some View {
-        Group {
-            if loaded && titles.isEmpty && events.isEmpty {
-                WelcomeView(ai: model.ai, onNew: onNew)
-            } else if events.isEmpty {
-                ContentUnavailableView("暂无更新", systemImage: "bell", description: Text("首次读取只建立基线，之后出现的新内容会显示在这里。"))
-            } else if filteredEvents.isEmpty {
-                ContentUnavailableView {
-                    Label("没有匹配的更新", systemImage: "line.3.horizontal.decrease.circle")
-                } description: {
-                    Text("试试调整关键词或筛选条件。")
-                } actions: {
-                    Button("清除筛选", action: clearFilters)
+        VStack(spacing: 0) {
+            if !activeFilterChips.isEmpty {
+                HStack(spacing: 8) {
+                    Label("已筛选：" + activeFilterChips.joined(separator: " · "), systemImage: "line.3.horizontal.decrease.circle")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("清除筛选", action: clearFilters).font(.caption).buttonStyle(.link)
                 }
-            } else {
-                List(filteredEvents) { e in
-                    EventRow(event: e, watchTitle: titles[e.watchID])
-                        .contentShape(Rectangle())
-                        .onTapGesture { model.open(e) }
-                        .contextMenu {
-                            Button("复制（含链接）") { Pasteboard.copy(EventRow.copyText(e)) }
-                            Button("标为已读") { model.markRead(e) }
-                        }
-                }
+                .padding(.horizontal, 14).padding(.vertical, 6)
+                .background(.quaternary.opacity(0.4))
+                Divider()
             }
+            Group {
+                if loaded && titles.isEmpty && !hasAnyEvents {
+                    WelcomeView(ai: model.ai, onNew: onNew)
+                } else if !hasAnyEvents && loaded {
+                    ContentUnavailableView("暂无更新", systemImage: "bell", description: Text("首次读取只建立基线，之后出现的新内容会显示在这里。"))
+                } else if events.isEmpty && loaded {
+                    ContentUnavailableView {
+                        Label("没有匹配的更新", systemImage: "line.3.horizontal.decrease.circle")
+                    } description: {
+                        Text("试试调整关键词或筛选条件。")
+                    } actions: {
+                        Button("清除筛选", action: clearFilters)
+                    }
+                } else {
+                    List(events) { e in
+                        EventRow(event: e, watchTitle: titles[e.watchID])
+                            .contentShape(Rectangle())
+                            .onTapGesture { model.open(e) }
+                            .contextMenu {
+                                Button("复制（含链接）") { Pasteboard.copy(EventRow.copyText(e)) }
+                                Button("标为已读") { model.markRead(e) }
+                            }
+                    }
+                }
+            }.frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .navigationTitle("更新")
         .searchable(text: $query, prompt: "搜索标题、摘要或来源")
@@ -324,7 +346,7 @@ struct UpdatesView: View {
                         Button("清除筛选", action: clearFilters)
                     }
                 } label: {
-                    Label("筛选", systemImage: (filterWatchID != nil || filterKind != nil) ? "slider.horizontal.3" : "slider.horizontal.3")
+                    Label("筛选", systemImage: "slider.horizontal.3")
                 }
                 .foregroundStyle((filterWatchID != nil || filterKind != nil) ? Color.accentColor : Color.primary)
                 .help("按关注事项或事件类型筛选")
@@ -333,10 +355,36 @@ struct UpdatesView: View {
                 Button("全部已读") { model.markAllRead() }.disabled(model.unread == 0)
             }
         }
-        .task(id: model.revision) {
-            let r = try? await model.store.db.read { db in (try Event.order(Column("createdAt").desc).limit(300).fetchAll(db), try Watch.fetchAll(db)) }
+        .task(id: reloadKey) {
+            let unread = unreadOnly, wid = filterWatchID, kind = filterKind
+            let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let r = try? await model.store.db.read { db -> ([Event], [Watch], Bool) in
+                let ws = try Watch.fetchAll(db)
+                let any = try Int.fetchOne(db, sql: "SELECT 1 FROM event LIMIT 1") != nil
+                var clauses: [String] = []
+                var args: [DatabaseValueConvertible] = []
+                if unread { clauses.append("readAt IS NULL") }
+                if let wid { clauses.append("watchID = ?"); args.append(wid) }
+                if let kind { clauses.append("kind = ?"); args.append(kind) }
+                if !q.isEmpty {
+                    let like = "%\(q)%"
+                    let matchedWatchIDs = ws.compactMap { w in w.title.lowercased().contains(q) ? w.id : nil }
+                    if matchedWatchIDs.isEmpty {
+                        clauses.append("(LOWER(title) LIKE ? OR LOWER(reason) LIKE ? OR LOWER(evidenceURL) LIKE ? OR LOWER(COALESCE(evidenceJSON, '')) LIKE ?)")
+                        args += [like, like, like, like]
+                    } else {
+                        let placeholders = Array(repeating: "?", count: matchedWatchIDs.count).joined(separator: ",")
+                        clauses.append("(LOWER(title) LIKE ? OR LOWER(reason) LIKE ? OR LOWER(evidenceURL) LIKE ? OR LOWER(COALESCE(evidenceJSON, '')) LIKE ? OR watchID IN (\(placeholders)))")
+                        args += [like, like, like, like] + matchedWatchIDs
+                    }
+                }
+                let whereSQL = clauses.isEmpty ? "" : "WHERE " + clauses.joined(separator: " AND ")
+                let evs = try Event.fetchAll(db, sql: "SELECT * FROM event \(whereSQL) ORDER BY createdAt DESC LIMIT 300", arguments: StatementArguments(args))
+                return (evs, ws, any)
+            }
             events = r?.0 ?? []
             titles = Dictionary(uniqueKeysWithValues: (r?.1 ?? []).map { ($0.id!, $0.title) })
+            hasAnyEvents = r?.2 ?? false
             loaded = r != nil
         }
     }

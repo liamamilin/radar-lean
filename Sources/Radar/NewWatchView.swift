@@ -22,7 +22,7 @@ struct NewWatchView: View {
             Form {
                 Section("你想关注什么？") {
                     TextEditor(text: $text).frame(height: 70).font(.body)
-                    Text("例如：关注 AI 开源项目，尤其是 Agent 和本地模型，排除 AI 绘画\n或：关注 https://github.com/owner/repo 的稳定版，1.0 以上提醒\n或：这个博客有关于本地 AI 的新文章就告诉我 https://…").font(.caption).foregroundStyle(.secondary)
+                    Text("例如：关注 GitHub 热门新项目（近 7 天 Top 20）\n或：关注 AI 开源项目，尤其是 Agent 和本地模型，排除 AI 绘画\n或：关注 https://github.com/owner/repo 的稳定版，1.0 以上提醒\n或：这个博客有关于本地 AI 的新文章就告诉我 https://…").font(.caption).foregroundStyle(.secondary)
                     HStack {
                         Button("分析并查找来源") { Task { await analyze() } }.disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || busy)
                         if busy { ProgressView().controlSize(.small); Text("正在分析并试读来源（联网搜索可能需要十几秒）…").font(.caption).foregroundStyle(.secondary) }
@@ -74,7 +74,7 @@ struct NewWatchView: View {
                             }
                         }
                         HStack {
-                            TextField("手动添加来源 URL", text: $manualURL).onSubmit { Task { await addManual() } }
+                            TextField("手动添加来源 URL（或 github:popular / github:search:…）", text: $manualURL).onSubmit { Task { await addManual() } }
                             Button("试读") { Task { await addManual() } }.disabled(manualURL.isEmpty || busy)
                         }
                         if candidates.contains(where: { $0.spec.kind == .web }) {
@@ -103,7 +103,8 @@ struct NewWatchView: View {
     func analyze() async {
         busy = true; message = nil; defer { busy = false }
         var p = PlanParser.parse(text)
-        if p.type != .githubRelease, let refined = await AIPlanner.refine(p, text: text) { p.include = refined.include; p.exclude = refined.exclude; if p.type == .topic { p.title = refined.title } }
+        let isGlobalGitHub = PlanParser.githubDiscoveryConfig(in: text) != nil
+        if p.type != .githubRelease && !isGlobalGitHub, let refined = await AIPlanner.refine(p, text: text) { p.include = refined.include; p.exclude = refined.exclude; if p.type == .topic { p.title = refined.title } }
         includeText = p.include.joined(separator: ", "); excludeText = p.exclude.joined(separator: ", ")
         plan = p
         candidates = await model.discovery.findSources(plan: p, text: text)
@@ -112,7 +113,7 @@ struct NewWatchView: View {
             let gh = candidates.filter { $0.ok && $0.matched == nil }, web = candidates.filter { $0.ok && ($0.matched ?? 0) > 0 }.prefix(4)
             selected = Set((gh + web + candidates.filter { $0.ok && $0.official }).map { $0.id })
         } else { selected = Set(candidates.filter { $0.ok }.prefix(1).map { $0.id }) }
-        let noSearch = p.type == .topic && !model.searchEnabled
+        let noSearch = p.type == .topic && !isGlobalGitHub && !model.searchEnabled
         if p.type == .topic && candidates.isEmpty { message = "内置目录没有匹配这个主题的来源。请提供 GitHub 仓库、RSS 或网页 URL。" }
         else if !candidates.contains(where: { $0.ok }) { message = "没有可用来源，不会创建空任务。" }
         else if noSearch { message = "未配置联网搜索（设置里填 Exa API Key），只用了内置目录和 GitHub 搜索。" }
@@ -122,6 +123,14 @@ struct NewWatchView: View {
     func addManual() async {
         let u = manualURL.trimmingCharacters(in: .whitespaces)
         busy = true; defer { busy = false }
+        if let ghSpec = Discovery.manualGitHubSpec(for: u) {
+            let c = await model.discovery.probe(ghSpec)
+            if !candidates.contains(where: { $0.id == c.id }) { candidates.append(c) }
+            if c.ok { selected.insert(c.id) }
+            manualURL = ""
+            if plan == nil { plan = WatchPlan(type: .topic, title: ghSpec.name) }
+            return
+        }
         var p = PlanParser.parse(u); p.targetURL = PlanParser.url(in: u) ?? u
         let found = await model.discovery.findSources(plan: p, text: u)
         if found.isEmpty { message = "无法识别这个地址"; return }

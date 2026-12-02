@@ -26,6 +26,27 @@ public struct Version: Comparable {
     }
 }
 
+public struct GitHubDiscoveryConfig: Equatable {
+    public var days: Int
+    public var top: Int
+    public var language: String?
+    public init(days: Int = 7, top: Int = 20, language: String? = nil) {
+        self.days = days; self.top = top; self.language = language
+    }
+    public var endpoint: String {
+        guard let language, !language.isEmpty else { return "*" }
+        return "language:\(language)"
+    }
+    public var selector: String { "days=\(days);top=\(top)" }
+    public var sourceName: String {
+        let langPart = language.map { " · \($0)" } ?? ""
+        return "GitHub 热门新项目\(langPart)（近 \(days) 天 Top \(top)）"
+    }
+    public var sourceSpec: SourceSpec {
+        SourceSpec(kind: .githubSearch, endpoint: endpoint, name: sourceName, selector: selector, interval: 6 * 3600)
+    }
+}
+
 public enum PlanParser {
     static let urlRegex = try! NSRegularExpression(pattern: #"https?://[^\s，。,；;)）>"']+"#)
 
@@ -40,8 +61,63 @@ public enum PlanParser {
         guard let u = URL(string: urlString), let h = u.host?.lowercased(), h == "github.com" || h == "www.github.com" else { return nil }
         let p = u.pathComponents.filter { $0 != "/" }
         guard p.count >= 2 else { return nil }
+        let reserved: Set<String> = ["trending", "topics", "orgs", "sponsors", "features", "marketplace", "explore", "collections", "search", "settings", "notifications", "issues", "pulls"]
+        if reserved.contains(p[0].lowercased()) { return nil }
         var repo = p[1]; if repo.hasSuffix(".git") { repo.removeLast(4) }
         return "\(p[0])/\(repo)"
+    }
+
+    /// Detects a request to track popular / trending new GitHub repositories across GitHub (e.g. "track popular new github repo",
+    /// "关注 GitHub 热门新项目", or "https://github.com/trending"), returning the window (default 7 days) and top-N cap (default 20).
+    public static func githubDiscoveryConfig(in text: String) -> GitHubDiscoveryConfig? {
+        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = t.lowercased()
+        let parsedDays = discoveryDays(in: t)
+        let parsedTop = discoveryTop(in: t)
+        if let uStr = url(in: t), let u = URL(string: uStr),
+           let h = u.host?.lowercased(), h == "github.com" || h == "www.github.com" {
+            let p = u.pathComponents.filter { $0 != "/" }
+            if p.first?.lowercased() == "trending" {
+                let lang = (p.count >= 2 && p[1].lowercased() != "developers") ? p[1] : nil
+                return GitHubDiscoveryConfig(days: parsedDays ?? 7, top: parsedTop ?? 20, language: lang)
+            }
+            if githubRepo(uStr) != nil { return nil }
+        }
+        guard lower.contains("github") else { return nil }
+        let popularOrNew = ["popular", "trending", "hot", "top ", "new repo", "new project", "newest",
+                            "热门", "流行", "爆火", "飙升", "趋势", "榜单", "排行", "新项目", "新仓库", "新开源", "新晋"]
+        let repoOrProject = ["repo", "repos", "repository", "repositories", "project", "projects", "open source", "open-source", "trending",
+                             "项目", "仓库", "开源", "榜单", "排行"]
+        guard popularOrNew.contains(where: lower.contains), repoOrProject.contains(where: lower.contains) else { return nil }
+        return GitHubDiscoveryConfig(days: parsedDays ?? 7, top: parsedTop ?? 20, language: nil)
+    }
+
+    static func discoveryDays(in text: String) -> Int? {
+        let lower = text.lowercased()
+        let pats = [#"(?:近|最近|过去)?\s*(\d+)\s*天"#, #"(?:last|past|within)?\s*(\d+)\s*(?:days?|d)\b"#]
+        for p in pats {
+            if let r = lower.range(of: p, options: .regularExpression),
+               let n = String(lower[r]).range(of: #"\d+"#, options: .regularExpression),
+               let v = Int(String(lower[r])[n]) {
+                return min(max(v, 1), 90)
+            }
+        }
+        if lower.contains("本周") || lower.contains("一周") || lower.contains("this week") || lower.contains("weekly") { return 7 }
+        if lower.contains("本月") || lower.contains("一个月") || lower.contains("this month") || lower.contains("monthly") { return 30 }
+        return nil
+    }
+
+    static func discoveryTop(in text: String) -> Int? {
+        let lower = text.lowercased()
+        let pats = [#"\btop\s*(\d+)\b"#, #"(?:排名前|前)\s*(\d+)"#]
+        for p in pats {
+            if let r = lower.range(of: p, options: .regularExpression),
+               let n = String(lower[r]).range(of: #"\d+"#, options: .regularExpression),
+               let v = Int(String(lower[r])[n]) {
+                return min(max(v, 1), 100)
+            }
+        }
+        return nil
     }
 
     static func minimumVersion(in text: String) -> String? {
@@ -98,10 +174,13 @@ public enum PlanParser {
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let lower = t.lowercased()
         let urlStr = url(in: t)
+        let ghTop = githubDiscoveryConfig(in: t)
         var plan: WatchPlan
         if let u = urlStr, let repo = githubRepo(u) {
             plan = WatchPlan(type: .githubRelease, title: "\(repo) 新版本")
             plan.targetURL = "https://github.com/\(repo)"
+        } else if let ghTop {
+            plan = WatchPlan(type: .topic, title: ghTop.sourceName)
         } else if let u = urlStr {
             let pageWords = ["网页", "页面", "更新日志", "changelog", "变化", "改版", "page"]
             let feedWords = ["rss", "atom", "feed", "博客", "blog", "文章", "订阅"]
@@ -135,7 +214,7 @@ public enum PlanParser {
            plan.include.isEmpty, let about = clause(after: ["关于", "about "], in: t) {
             plan.include = splitList(about.replacingOccurrences(of: "的新文章", with: "").replacingOccurrences(of: "有", with: "")).filter { $0.count < 24 }
         }
-        if plan.type == .topic, plan.include.isEmpty {
+        if plan.type == .topic, plan.include.isEmpty, ghTop == nil {
             // "关注 ChatGPT、Claude、Codex 的最新动态，包括价格、额度…": the names are the subjects, what follows "包括" is what to watch for
             let (subjects, focus) = subjectsAndFocus(in: t)
             plan.include = subjects

@@ -65,6 +65,98 @@ final class JudgingTests: XCTestCase {
         XCTAssertEqual(Engine.judgeHackerNews(hn("Show HN: self post", 80, "https://news.ycombinator.com/item?id=1")).kind, "update")
         XCTAssertEqual(Engine.judgeHackerNews(hn("Big lab launches new model", 300, "https://lab.example/x")).kind, "majorUpdate")
     }
+
+    func testGeneralNewsFeedDoesNotFloodMajorUpdate() {
+        let feedPlan = WatchPlan(type: .feed, title: "区块链 / 加密货币 / Web3")
+        let noisyHeadlines = [
+            "Theory Ventures 发布 2027年12个AI预测：谷歌或领跑 AI",
+            "DeepSeek重磅开源！一张卡年入百万的秘诀",
+            "Predict.fun Pledges Payouts After Stale-Price Settlements",
+            "币安今日将上线 Monad (MON) 并为其添加种子标签",
+            "Dolomite Announces a Halt to New WLFI Deposits",
+            "Hong Kong launches digital asset platform for debt securities",
+            "XRP Ledger Lending Loses Its Dec. 11 Launch Window",
+        ]
+        for h in noisyHeadlines {
+            let j = Engine.evaluate(plan: feedPlan, kind: .rss, entry: entry(h), change: .new)
+            XCTAssertEqual(j?.kind, "update", h)
+        }
+        XCTAssertFalse(Engine.isPricingNews("Predict.fun Pledges Payouts After Stale-Price Settlements"))
+        XCTAssertFalse(Engine.isPricingNews("Bitcoin price rebounds above 100k"))
+        XCTAssertTrue(Engine.isPricingNews("OpenAI API pricing cut by 50%"))
+    }
+}
+
+final class GlobalGitHubDiscoveryTests: Base {
+    let searchURL = "https://api.github.com/search/repositories"
+    func ago(_ days: Double) -> String { Fetcher.iso.string(from: Date().addingTimeInterval(-days * 86400)) }
+    func repoJSON(_ items: [(Int, String, Int, Double, String, Int)]) -> Data {
+        let rows = items.map { (id, name, stars, age, desc, forks) in
+            #"{"id":\#(id),"full_name":"\#(name)","html_url":"https://github.com/\#(name)","description":"\#(desc)","stargazers_count":\#(stars),"forks_count":\#(forks),"language":"Rust","topics":[],"created_at":"\#(ago(age))","pushed_at":"\#(ago(0))","fork":false,"archived":false}"#
+        }
+        return Data(#"{"items":[\#(rows.joined(separator: ","))]}"#.utf8)
+    }
+
+    func testNaturalLanguageAndTrendingURLParseAsGlobalTop20In7Days() async {
+        let d = Discovery(fetcher: engine.fetcher, store: store)
+        for text in ["track popular new github repo", "关注 GitHub 热门新项目", "https://github.com/trending"] {
+            let p = PlanParser.parse(text)
+            XCTAssertEqual(p.type, .topic, text)
+            XCTAssertTrue(p.include.isEmpty, text)
+            let specs = await d.specs(for: p, text: text)
+            XCTAssertEqual(specs.count, 1, text)
+            XCTAssertEqual(specs[0].kind, .githubSearch, text)
+            XCTAssertEqual(specs[0].endpoint, "*", text)
+            XCTAssertEqual(specs[0].selector, "days=7;top=20", text)
+            XCTAssertEqual(specs[0].uniqueKey, "github-search:*#days=7;top=20", text)
+        }
+        // Custom window / count and language URL
+        let custom = PlanParser.parse("关注 GitHub 近 14 天排名前 30 的热门新仓库，排除 crypto")
+        XCTAssertEqual(custom.exclude, ["crypto"])
+        let customSpecs = await d.specs(for: custom, text: "关注 GitHub 近 14 天排名前 30 的热门新仓库，排除 crypto")
+        XCTAssertEqual(customSpecs.first?.selector, "days=14;top=30")
+        let py = PlanParser.githubDiscoveryConfig(in: "https://github.com/trending/python")
+        XCTAssertEqual(py?.endpoint, "language:python")
+        // Must not hijack normal repo releases or product watches
+        XCTAssertNil(PlanParser.githubDiscoveryConfig(in: "关注 https://github.com/ollama/ollama 的稳定版"))
+        XCTAssertNil(PlanParser.githubDiscoveryConfig(in: "关注 GitHub Copilot 的最新动态"))
+    }
+
+    func testGlobalTop20FetchesSingleWindowAndReportsRankedNewProjects() async throws {
+        var capturedURLs: [String] = []
+        Stub.dynamic = { url in
+            capturedURLs.append(url.absoluteString)
+            return .init(body: self.repoJSON([
+                (1, "acme/base-repo", 500, 2, "Baseline popular repo for testing", 40),
+            ]))
+        }
+        let spec = GitHubDiscoveryConfig(days: 7, top: 20).sourceSpec
+        let (w, s) = try watch(WatchPlan(type: .topic, title: spec.name), spec)
+        let base = await engine.check(sourceID: s.id!)
+        XCTAssertEqual(base.events.count, 0)
+        XCTAssertEqual(capturedURLs.count, 1)                                           // single ranked query, not 3-band crawl
+        let q = capturedURLs[0].removingPercentEncoding ?? ""
+        XCTAssertTrue(q.contains("per_page=20"))
+        XCTAssertTrue(q.contains("q=created:>="))
+        XCTAssertFalse(q.contains("*"))
+
+        Stub.dynamic = { _ in
+            .init(body: self.repoJSON([
+                (2, "acme/rocket", 1200, 1, "Blazing fast local tool for devs", 90),
+                (3, "acme/cjk", 400, 2, "本地开源效率工具", 35),
+                (4, "acme/farm", 1000, 1, "Suspicious star farm repo", 2),
+                (1, "acme/base-repo", 550, 2, "Baseline popular repo for testing", 42),
+            ]))
+        }
+        let next = await engine.check(sourceID: s.id!)
+        XCTAssertEqual(next.events.map { $0.title }, ["acme/rocket", "acme/cjk"])       // farm dropped, baseline not repeated
+        XCTAssertTrue(next.events[0].reason.contains("#1"))
+        XCTAssertTrue(next.events[0].kind == "newProject")
+        // Repeat check stays quiet
+        let again = await engine.check(sourceID: s.id!)
+        XCTAssertEqual(again.events.count, 0)
+        _ = w
+    }
 }
 
 final class ModelListFlowTests: Base {

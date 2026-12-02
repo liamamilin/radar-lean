@@ -386,7 +386,9 @@ public struct SourceSpec: Hashable, Codable {
     public var uniqueKey: String {
         switch kind {
         case .githubReleases: return "github-releases:" + endpoint.lowercased()
-        case .githubSearch: return "github-search:" + endpoint.lowercased().split(separator: " ").joined(separator: " ")
+        case .githubSearch:
+            let base = "github-search:" + endpoint.lowercased().split(separator: " ").joined(separator: " ")
+            return (selector ?? "").isEmpty ? base : base + "#" + selector!
         case .rss: return "rss:" + normalizeURL(endpoint)
         case .json: return "json:" + normalizeURL(endpoint) + "#" + (selector ?? "")
         case .hackerNews: return "hn:" + endpoint.lowercased().split(separator: " ").joined(separator: " ")

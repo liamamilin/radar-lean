@@ -110,7 +110,7 @@ public final class Fetcher {
         if let lastModified { cond["If-Modified-Since"] = lastModified }
         switch src.kind {
         case .githubReleases: return try await fetchReleases(src.endpoint, cond: cond)
-        case .githubSearch: return try await fetchSearch(src.endpoint, cond: cond)
+        case .githubSearch: return try await fetchSearch(src.endpoint, selector: src.selector, cond: cond)
         case .rss: return try await fetchFeed(src.endpoint, cond: cond)
         case .web where src.selector?.hasPrefix("js:") == true, .list where src.selector?.hasPrefix("js:") == true:
             // selector "js:<css>": let a browser engine run the page's JavaScript first
@@ -150,9 +150,36 @@ public final class Fetcher {
         return FetchResult(entries: entries, etag: r.headers["etag"], title: repo)
     }
 
+    /// Optional selector for `.githubSearch`, e.g. `days=7;top=20` for a single ranked top-N window instead of the 3-band topic crawl.
+    public static func parseGitHubSearchOptions(_ selector: String?) -> (days: Int, top: Int)? {
+        guard let selector, !selector.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        var days: Int?, top: Int?
+        for part in selector.split(separator: ";") {
+            guard let eq = part.firstIndex(of: "=") else { continue }
+            let k = part[..<eq].trimmingCharacters(in: .whitespaces).lowercased()
+            let v = Int(part[part.index(after: eq)...].trimmingCharacters(in: .whitespaces))
+            if k == "days", let v { days = min(max(v, 1), 90) }
+            else if k == "top", let v { top = min(max(v, 1), 100) }
+        }
+        guard days != nil || top != nil else { return nil }
+        return (days ?? 7, top ?? 20)
+    }
+
     /// Three star bands over recent creation dates, merged: fresh risers (14 days, 5+ stars), the middle band (90 days, 30–400 stars)
     /// and the top band (90 days, 400+). One ranking by stars would be filled by mega-projects and hide everything in the middle.
-    func fetchSearch(_ query: String, cond: [String: String]) async throws -> FetchResult {
+    /// When `selector` specifies `days=N;top=K` (e.g. `days=7;top=20`), fetches a single ranked Top-K list over the last N days.
+    func fetchSearch(_ query: String, selector: String? = nil, cond: [String: String]) async throws -> FetchResult {
+        if let opt = Self.parseGitHubSearchOptions(selector) {
+            var entries = try await searchRepos(query, days: opt.days, stars: ">=10", perPage: opt.top)
+            for i in entries.indices {
+                entries[i].meta["rank"] = "\(i + 1)"
+                entries[i].meta["windowDays"] = "\(opt.days)"
+                entries[i].meta["topN"] = "\(opt.top)"
+            }
+            let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+            let label = (trimmed.isEmpty || trimmed == "*") ? "GitHub 热门新项目（近 \(opt.days) 天 Top \(opt.top)）" : trimmed
+            return FetchResult(entries: entries, title: label)
+        }
         var seen = Set<Int>(), entries: [FetchedEntry] = []
         for (days, stars) in [(14, ">=5"), (90, "30..400"), (90, ">400")] {
             for e in try await searchRepos(query, days: days, stars: stars, perPage: 100) where seen.insert(Int(e.externalKey) ?? 0).inserted {
@@ -163,7 +190,13 @@ public final class Fetcher {
     }
 
     /// One cheap query, enough to tell a candidate source works and show samples.
-    public func sampleSearch(_ query: String) async throws -> FetchResult {
+    public func sampleSearch(_ query: String, selector: String? = nil) async throws -> FetchResult {
+        if let opt = Self.parseGitHubSearchOptions(selector) {
+            let items = try await searchRepos(query, days: opt.days, stars: ">=10", perPage: min(opt.top, 20))
+            let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+            let label = (trimmed.isEmpty || trimmed == "*") ? "GitHub 热门新项目（近 \(opt.days) 天 Top \(opt.top)）" : trimmed
+            return FetchResult(entries: items, title: label)
+        }
         var items = try await searchRepos(query, days: 90, stars: "30..400", perPage: 20)
         // a topic whose only projects are days old with a handful of stars is a working source too
         if items.isEmpty { items = try await searchRepos(query, days: 14, stars: ">=5", perPage: 20) }
@@ -173,8 +206,10 @@ public final class Fetcher {
     func searchRepos(_ query: String, days: Int, stars: String, perPage: Int) async throws -> [FetchedEntry] {
         let df = DateFormatter(); df.dateFormat = "yyyy-MM-dd"; df.timeZone = TimeZone(identifier: "UTC")
         let since = df.string(from: Date().addingTimeInterval(-Double(days) * 86400))
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let prefix = (trimmed.isEmpty || trimmed == "*") ? "" : "\(trimmed) "
         var c = URLComponents(string: "\(githubBase)/search/repositories")!
-        c.queryItems = [URLQueryItem(name: "q", value: "\(query) created:>=\(since) stars:\(stars) fork:false archived:false"),
+        c.queryItems = [URLQueryItem(name: "q", value: "\(prefix)created:>=\(since) stars:\(stars) fork:false archived:false"),
                         URLQueryItem(name: "sort", value: "stars"), URLQueryItem(name: "order", value: "desc"),
                         URLQueryItem(name: "per_page", value: String(perPage))]
         if githubBase == "https://api.github.com" {
